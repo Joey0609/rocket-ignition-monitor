@@ -17,24 +17,84 @@ import cv2
 import numpy as np
 
 from .camera_guard import CameraGuard
-from .detector import IgnitionFSM, ImageEvidence
 from .engine_glow import EngineGlowPipeline, make_engine_fsm
 
 DEFAULTS = {
-    "detector_mode": "engine_glow",
     "engine_roi": [0.47, 0.79, 0.55, 0.91],
     "engine_candidate_threshold": 0.0005,
     "engine_strong_threshold": 0.001,
-    "auto_viewport": True,
-    "roi": [0.03, 0.10, 0.80, 0.83],
-    "candidate_threshold": 0.0005,
-    "strong_threshold": 0.01,
-    "min_warm_score": 0.0003,
+    "detect_window_enabled": False,
+    "detect_window_start": "",
+    "detect_window_end": "",
     "confirm_command": "",
     "retract_command": "",
     "commands_enabled": False,
     "command_timeout": 10,
 }
+
+# Keys from the merged legacy branch; dropped so one recognition path stays.
+LEGACY_KEYS = (
+    "detector_mode",
+    "auto_viewport",
+    "roi",
+    "candidate_threshold",
+    "strong_threshold",
+    "min_warm_score",
+    "detect_preroll",
+)
+
+
+def parse_local_time(value):
+    """Parse an ISO local datetime into an epoch timestamp (None when unset)."""
+    from datetime import datetime
+
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace(" ", "T"))
+    except ValueError as exc:
+        raise ValueError("时间格式无效，请重新选择") from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.astimezone()
+    return parsed.timestamp()
+
+
+def format_local_time(epoch):
+    from datetime import datetime
+
+    return datetime.fromtimestamp(epoch).strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def detection_window(config, now=None):
+    """Describe the recognition window and the phase inside it."""
+    now = time.time() if now is None else now
+    enabled = bool(config.get("detect_window_enabled"))
+    try:
+        start = parse_local_time(config.get("detect_window_start", ""))
+        end = parse_local_time(config.get("detect_window_end", ""))
+        if start is not None and end is not None and end <= start:
+            start = end = None
+    except ValueError:
+        start = end = None
+    info = {
+        "enabled": enabled and start is not None and end is not None,
+        "start_ts": start,
+        "end_ts": end,
+        "now": now,
+        "start_at": format_local_time(start) if start is not None else "",
+        "end_at": format_local_time(end) if end is not None else "",
+        "state": "unset",
+    }
+    if not info["enabled"]:
+        return info
+    if now < start:
+        info["state"] = "waiting"
+    elif now < end:
+        info["state"] = "active"
+    else:
+        info["state"] = "ended"
+    return info
 
 
 class Store:
@@ -52,13 +112,16 @@ class Store:
         self.db.commit()
         p = self.root / "config.json"
         saved = json.loads(p.read_text()) if p.exists() else {}
+        dropped = [key for key in LEGACY_KEYS if key in saved]
+        for key in dropped:
+            saved.pop(key)
         self.config = DEFAULTS | saved
-        if saved and "detector_mode" not in saved:
+        if dropped:
             self.save(self.config)
             self.event(
                 "config_migrated",
-                detector_mode="engine_glow",
-                reason="Legacy ROI and thresholds preserved separately; check the engine ROI.",
+                removed=dropped,
+                reason="Merged single recognition path; fixed user ROI and optimal thresholds.",
             )
 
     def save(self, config):
@@ -215,6 +278,9 @@ class Monitor:
         self.frame_id = 0
         self.fsm = None
         self.job_config = None
+        self.detection_enabled = True
+        self.detection_revision = 0
+        self.active_from = None
         self.status = {
             "phase": "idle",
             "state": "IDLE",
@@ -252,31 +318,39 @@ class Monitor:
             if self.status["phase"] not in ("idle", "ended", "error"):
                 self.status.update(phase="stopped", state="STOPPED", event=None, fps=0)
 
-    def start(self, source, name, is_stream=False):
+    def set_detection(self, enabled):
+        with self.lock:
+            if self.detection_enabled != enabled:
+                self.detection_enabled = enabled
+                self.detection_revision += 1
+                self.status.update(detection_enabled=enabled, state='WARMUP' if enabled else 'DETECTION_OFF', event=None, score=0)
+            return self.snapshot()
+
+    def start(self, source, name, is_stream=False, config_override=None, detection_enabled=True, active_from=None):
         with self.control:
             self._stop()
             self.stop_event = threading.Event()
             config = copy.deepcopy(self.store.config)
+            if config_override:
+                config.update(copy.deepcopy(config_override))
             job = uuid.uuid4().hex
             with self.lock:
-                self.fsm = (
-                    make_engine_fsm(
-                        config["engine_candidate_threshold"],
-                        config["engine_strong_threshold"],
-                    )
-                    if config["detector_mode"] == "engine_glow"
-                    else IgnitionFSM(
-                        config["candidate_threshold"], config["strong_threshold"]
-                    )
+                self.fsm = make_engine_fsm(
+                    config["engine_candidate_threshold"],
+                    config["engine_strong_threshold"],
                 )
                 self.job_config = config
+                self.detection_enabled = detection_enabled
+                self.active_from = active_from
+                self.detection_revision += 1
                 self.jpeg = None
                 self.frame_id += 1
                 self.status = {
                     "phase": "connecting",
-                    "detector_mode": config["detector_mode"],
                     "active_roi": None,
-                    "state": "WARMUP",
+                    "active_from": active_from,
+                    "state": "WARMUP" if detection_enabled else "DETECTION_OFF",
+                    "detection_enabled": detection_enabled,
                     "event": None,
                     "confirmed_latched": False,
                     "frames": 0,
@@ -330,20 +404,14 @@ class Monitor:
         reconnects = 0
         timestamp = -0.1
         ev = None
-        guard = None
-        engine_mode = config["detector_mode"] == "engine_glow"
-        width, height = (480, 270) if engine_mode else (320, 180)
+        applied_revision = -1
+        width, height = 480, 270
 
         def new_evidence():
-            return (
-                EngineGlowPipeline(config["engine_roi"], config["auto_viewport"])
-                if engine_mode
-                else ImageEvidence(config["roi"], adapt_alpha=0.02)
-            )
+            return EngineGlowPipeline(config["engine_roi"])
 
         while not self.stop_event.is_set():
             ev = new_evidence()
-            guard = CameraGuard()
             opts = (
                 [
                     "-rw_timeout",
@@ -387,67 +455,63 @@ class Monitor:
                 with self.lock:
                     self.proc = proc
                 while not self.stop_event.is_set():
-                    data = proc.stdout.read(width * height * 3)
+                    frame_size = width * height * 3
+                    data = bytearray()
+                    while len(data) < frame_size and not self.stop_event.is_set():
+                        chunk = proc.stdout.read(frame_size - len(data))
+                        if not chunk:
+                            break
+                        data.extend(chunk)
                     if not data:
                         break
-                    if len(data) != width * height * 3:
+                    if len(data) != frame_size:
+                        if self.stop_event.is_set():
+                            break
                         raise RuntimeError("incomplete video frame")
                     frame = np.frombuffer(data, np.uint8).reshape(height, width, 3)
-                    if engine_mode:
-                        features = ev.update(frame)
-                        changed = features["scene_cut"]
-                        score = features["score"]
-                    else:
-                        changed = guard.update(frame)
-                        if changed:
-                            ev = new_evidence()
-                        features = ev.update(frame)
-                        score = (
-                            features["novel_score"]
-                            if features["warm_new_score"] >= config["min_warm_score"]
-                            else 0
-                        )
                     now = time.monotonic()
-                    # Media frame order establishes 10 FPS evidence; wall gaps invalidate the FSM.
                     with self.lock:
-                        if (
-                            is_stream
-                            and last_frame is not None
-                            and now - last_frame > 0.35
-                        ):
-                            timestamp += now - last_frame
+                        if self.detection_revision != applied_revision:
+                            applied_revision = self.detection_revision
                             ev = new_evidence()
-                            features["ready"] = False
-                        timestamp = max(
-                            timestamp + 0.1, (self.fsm.last_timestamp or -1) + 0.1
-                        )
-                        result = self.fsm.update(
-                            score,
-                            timestamp,
-                            features["ready"],
-                            changed or features["scene_cut"],
-                            features["baseline_return"],
-                        )
+                            if self.detection_enabled:
+                                self.fsm = make_engine_fsm(
+                                    config["engine_candidate_threshold"],
+                                    config["engine_strong_threshold"],
+                                )
                         count += 1
-                        self.status.update(
-                            phase="running",
-                            state=result.state,
-                            event=result.event,
-                            confirmed_latched=self.fsm.confirmed,
-                            frames=count,
-                            source_seconds=round((count - 1) / 10, 1),
-                            score=score,
-                            fps=round(count / max(0.1, now - started), 1),
-                            decision_id=result.decision_id,
-                            error=None,
-                            reconnects=reconnects,
-                            active_roi=features.get("active_roi", config["roi"]),
-                            analysis_resolution=[width, height],
-                        )
-                        self._action(result, (count - 1) / 10)
-                        ok, jpg = cv2.imencode(
-                            ".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85]
-                        )
+                        self.status.update(phase="running", frames=count, source_seconds=round((count - 1) / 10, 1), fps=round(count / max(0.1, now - started), 1), error=None, reconnects=reconnects, analysis_resolution=[width, height])
+                        if self.detection_enabled:
+                            features = ev.update(frame)
+                            score = features["score"]
+                            if is_stream and last_frame is not None and now - last_frame > 0.35:
+                                timestamp += now - last_frame
+                                ev = new_evidence()
+                                features["ready"] = False
+                            window = detection_window(self.store.config) if getattr(self, 'window_managed', False) else None
+                            active = (not window['enabled'] or window['state'] == 'active') if window else (
+                                self.active_from is None or time.time() >= self.active_from
+                            )
+                            timestamp = max(timestamp + 0.1, (self.fsm.last_timestamp or -1) + 0.1)
+                            result = self.fsm.update(
+                                score,
+                                timestamp,
+                                features["ready"] and active,
+                                False,
+                                features["baseline_return"],
+                            )
+                            self.status.update(
+                                state=result.state,
+                                event=result.event,
+                                confirmed_latched=self.fsm.confirmed,
+                                score=score,
+                                decision_id=result.decision_id,
+                                active_roi=features.get("active_roi", config["engine_roi"]),
+                            )
+                            self._action(result, (count - 1) / 10)
+                        else:
+                            self.status.update(state="DETECTION_OFF", event=None, score=0)
+                        ok, jpg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
                         if ok:
                             self.jpeg = jpg.tobytes()
                             self.frame_id += 1

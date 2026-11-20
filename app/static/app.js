@@ -148,10 +148,7 @@ function renderStatus(s) {
   if (s.active_roi) drawROI(s.active_roi);
   const running = ["running", "connecting", "reconnecting"].includes(s.phase);
   $("phase").textContent = phases[s.phase] || s.phase;
-  $("confirm-policy").textContent =
-    (s.detector_mode || config.detector_mode) === "legacy"
-      ? "最近 10 帧至少 8 帧强证据"
-      : "喷口局部强证据，4 帧中至少 3 帧确认";
+  $("confirm-policy").textContent = "喷口局部强证据，4 帧中至少 3 帧确认";
   $("phase").parentElement.classList.toggle("live", s.phase === "running");
   $("source-name").textContent = s.source_name || "NO SIGNAL";
   $("start").disabled = running || uploading;
@@ -252,7 +249,7 @@ function renderEvents(events) {
   }
 }
 function drawROI(activeROI) {
-  const [x1, y1, x2, y2] = activeROI || (config.detector_mode === "legacy" ? config.roi : config.engine_roi) || [0.47, 0.79, 0.55, 0.91];
+  const [x1, y1, x2, y2] = activeROI || config.engine_roi || [0.47, 0.79, 0.55, 0.91];
   Object.assign($("roi-box").style, {
     left: x1 * 100 + "%",
     top: y1 * 100 + "%",
@@ -372,21 +369,12 @@ $("fullscreen").onclick = () => {
       .catch(() => toast("当前浏览器不支持全屏", true));
 };
 function fillDetectorSettings() {
-  const engine = $("detector-mode").value === "engine_glow";
-  const roi = (engine ? config.engine_roi : config.roi) || [0.47,0.79,0.55,0.91];
-  roi.forEach((v,i) => $("roi-"+i).value = v);
-  $("candidate-threshold").value = (engine ? config.engine_candidate_threshold : config.candidate_threshold) || .0005;
-  $("strong-threshold").value = (engine ? config.engine_strong_threshold : config.strong_threshold) || (engine ? .001 : .01);
-  $("warm-threshold").value = config.min_warm_score ?? .0003;
-  $("warm-threshold").disabled = engine;
-  $("auto-viewport").disabled = !engine;
+  const roi = config.engine_roi || [0.47, 0.79, 0.55, 0.91];
+  roi.forEach((v, i) => ($("roi-" + i).value = v));
 }
-$("detector-mode").onchange = fillDetectorSettings;
 $("settings-open").onclick = async () => {
   try {
     config = await api("config");
-    $("detector-mode").value = config.detector_mode || "engine_glow";
-    $("auto-viewport").checked = config.auto_viewport !== false;
     fillDetectorSettings();
     $("commands-enabled").checked = config.commands_enabled;
     $("confirm-command").value = config.confirm_command;
@@ -400,20 +388,14 @@ $("settings-open").onclick = async () => {
 $("settings-close").onclick = () => $("settings").close();
 $("settings-form").onsubmit = async (e) => {
   e.preventDefault();
-  const engine = $("detector-mode").value === "engine_glow";
   const data = {
     ...config,
-    detector_mode: $("detector-mode").value,
-    auto_viewport: $("auto-viewport").checked,
     commands_enabled: $("commands-enabled").checked,
     confirm_command: $("confirm-command").value,
     retract_command: $("retract-command").value,
     command_timeout: Number($("command-timeout").value),
   };
-  data[engine ? "engine_roi" : "roi"] = [0,1,2,3].map(i => Number($("roi-" + i).value));
-  data[engine ? "engine_candidate_threshold" : "candidate_threshold"] = Number($("candidate-threshold").value);
-  data[engine ? "engine_strong_threshold" : "strong_threshold"] = Number($("strong-threshold").value);
-  data.min_warm_score = Number($("warm-threshold").value);
+  data.engine_roi = [0, 1, 2, 3].map((i) => Number($("roi-" + i).value));
   try {
     await api("config", { method: "PUT", body: JSON.stringify(data) });
     config = data;

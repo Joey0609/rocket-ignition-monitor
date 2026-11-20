@@ -1,0 +1,5 @@
+双击“打开监控.bat”，六路画面会在同一个窗口自动打开。
+画面断开时，点击“重新连接”；点击“停止画面”可停止所有画面。
+此版本同时显示画面，不播放声音。
+通道名称和地址来自同文件夹中的 source.txt，每两行分别是名称和 RTMP 地址，最多显示六路。
+需要 Python（带 Tkinter 和 Pillow）以及 FFmpeg 的 ffmpeg.exe。本机默认使用 D:\PC_Helper\FFmpeg-Full\ffmpeg.exe，也可以将 ffmpeg.exe 放入本文件夹，或加入 PATH。

@@ -4,70 +4,6 @@ import cv2
 import numpy as np
 
 
-class MainViewport:
-    """Find SpaceLens's orange broadcast frame; otherwise use the complete image."""
-
-    def bounds(self, frame):
-        h, w = frame.shape[:2]
-        factor = 2 if w >= 700 else 1
-        small = cv2.resize(
-            frame, (w // factor, h // factor), interpolation=cv2.INTER_AREA
-        )
-        hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
-        mask = (
-            ((hsv[:, :, 0] <= 25) | (hsv[:, :, 0] >= 170))
-            & (hsv[:, :, 1] >= 120)
-            & (hsv[:, :, 2] >= 110)
-        )
-        sh, sw = mask.shape
-        columns = mask.sum(axis=0)
-        lefts = np.flatnonzero(columns[: int(sw * 0.12)] >= sh * 0.42)
-        rights = np.flatnonzero(
-            columns[int(sw * 0.65) : int(sw * 0.87)] >= sh * 0.35
-        ) + int(sw * 0.65)
-        if not len(lefts) or not len(rights):
-            return (0, 0, w, h)
-        left, right = int(lefts[0]), int(rights[-1])
-        row_counts = mask[:, left : right + 1].sum(axis=1)
-        tops = np.flatnonzero(row_counts[: int(sh * 0.15)] >= (right - left) * 0.72)
-        bottoms = np.flatnonzero(
-            row_counts[int(sh * 0.65) : int(sh * 0.91)] >= (right - left) * 0.72
-        ) + int(sh * 0.65)
-        if not len(tops) or not len(bottoms):
-            return (0, 0, w, h)
-        top, bottom = int(tops[0]), int(bottoms[-1])
-        if not 0.45 * sh <= bottom - top <= 0.9 * sh:
-            return (0, 0, w, h)
-        margin = max(2, round(w * 0.004))
-        return (
-            left * factor + margin,
-            top * factor + margin,
-            right * factor - margin,
-            bottom * factor - margin,
-        )
-
-
-class BackgroundGuard:
-    """Large scene changes invalidate evidence; local ignition light does not."""
-
-    def __init__(self):
-        self.previous = None
-
-    def update(self, view):
-        gray = cv2.cvtColor(cv2.resize(view, (256, 144)), cv2.COLOR_BGR2GRAY)
-        # Upper and lateral background, away from the nozzle and central vehicle.
-        mask = np.zeros(gray.shape, np.uint8)
-        mask[8:94, 4:94] = 1
-        mask[8:94, 166:246] = 1
-        cut = False
-        if self.previous is not None:
-            residual = np.abs(gray.astype(np.int16) - self.previous.astype(np.int16))
-            residual = residual[mask.astype(bool)]
-            cut = np.mean(residual > 35) > 0.45 and np.mean(residual) > 40
-        self.previous = gray
-        return bool(cut)
-
-
 class Stabilizer:
     """Track static upper-scene corners; align current pixels to the background."""
 
@@ -340,49 +276,21 @@ class LocalGlowEvidence:
 
 
 class EngineGlowPipeline:
-    def __init__(self, roi=(0.47, 0.79, 0.55, 0.91), auto_viewport=True):
-        self.roi = list(roi)
-        self.auto_viewport = auto_viewport
-        self.viewport_finder = MainViewport()
-        self.viewport = None
-        self.guard = BackgroundGuard()
+    """Single recognition path: user-calibrated fixed ROI, no cut handling."""
+
+    def __init__(self, roi=(0.47, 0.79, 0.55, 0.91)):
+        self.roi = [float(v) for v in roi]
         self.evidence = LocalGlowEvidence(self.roi)
         self.stabilizer = Stabilizer()
 
     def update(self, frame):
-        h, w = frame.shape[:2]
-        bounds = (
-            self.viewport_finder.bounds(frame) if self.auto_viewport else (0, 0, w, h)
-        )
-        changed = (
-            self.viewport is not None
-            and max(abs(a - b) for a, b in zip(bounds, self.viewport)) > 5
-        )
-        if self.viewport is not None and not changed:
-            bounds = self.viewport
-        self.viewport = bounds
-        x1, y1, x2, y2 = bounds
-        view = frame[y1:y2, x1:x2]
-        if changed:
-            self.guard = BackgroundGuard()
-        cut = self.guard.update(view) or changed
-        if cut:
-            self.evidence = LocalGlowEvidence(self.roi, warmup_frames=20)
-            self.stabilizer = Stabilizer()
-        aligned = self.stabilizer.align(view)
-        if self.stabilizer.changed:
-            cut = True
-            self.evidence = LocalGlowEvidence(self.roi, warmup_frames=20)
+        # The ROI is an absolute frame-relative box calibrated by the operator.
+        aligned = self.stabilizer.align(frame)
         result = self.evidence.update(aligned)
         result["registration"] = self.stabilizer.registration
-        result["scene_cut"] = cut
-        result["active_roi"] = [
-            (x1 + self.roi[0] * (x2 - x1)) / w,
-            (y1 + self.roi[1] * (y2 - y1)) / h,
-            (x1 + self.roi[2] * (x2 - x1)) / w,
-            (y1 + self.roi[3] * (y2 - y1)) / h,
-        ]
-        result["viewport"] = [v / d for v, d in zip(bounds, (w, h, w, h))]
+        result["scene_cut"] = False
+        result["active_roi"] = list(self.roi)
+        result["viewport"] = [0.0, 0.0, 1.0, 1.0]
         return result
 
 

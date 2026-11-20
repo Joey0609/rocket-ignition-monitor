@@ -6,8 +6,8 @@ import pathlib
 from dataclasses import asdict
 
 import cv2
+import numpy as np
 
-from app.detector import IgnitionFSM, ImageEvidence
 from app.engine_glow import EngineGlowPipeline, make_engine_fsm
 
 
@@ -15,17 +15,12 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("folder", type=pathlib.Path)
     p.add_argument(
-        "--detector-mode", choices=["engine_glow", "legacy"], default="engine_glow"
-    )
-    p.add_argument("--no-auto-viewport", action="store_true")
-    p.add_argument(
         "--roi", required=True, help="x1,y1,x2,y2，0~1归一化，框住喷口与邻近照亮区域"
     )
     p.add_argument(
-        "--fps", type=float, default=10, help="图片序列的采样速率，不是原始视频FPS"
+        "--fps", type=float, default=10, help="图片序列的采样速率，必须是 10"
     )
     p.add_argument("--threshold", type=float, default=0.0005)
-    p.add_argument("--method", choices=["color", "contrast", "novel"], default="novel")
     p.add_argument(
         "--strong-threshold",
         type=float,
@@ -38,14 +33,13 @@ def main():
         help='可选误报反馈JSON，例如 [{"sample_index":25}]',
     )
     p.add_argument(
-        "--reference", type=pathlib.Path, help="仅旧版模式：同机位点火前参考图"
-    )
-    p.add_argument(
         "--out", type=pathlib.Path, default=pathlib.Path("image_predictions.json")
     )
     a = p.parse_args()
     if a.fps <= 0:
         p.error("--fps must be positive")
+    if abs(a.fps - 10) > 1e-9:
+        p.error("Image sequences must be sampled at 10 FPS")
     files = sorted(
         x
         for x in a.folder.iterdir()
@@ -60,37 +54,11 @@ def main():
     if len(roi) != 4 or not (0 <= roi[0] < roi[2] <= 1 and 0 <= roi[1] < roi[3] <= 1):
         p.error("--roi must be ordered normalized x1,y1,x2,y2")
     cv2.setNumThreads(1)
-    engine_mode = a.detector_mode == "engine_glow"
-    if engine_mode and abs(a.fps - 10) > 1e-9:
-        p.error("Engine mode expects a 10 FPS sampled image sequence")
-    if engine_mode and a.reference:
-        p.error(
-            "Engine mode uses the first 50 sequence frames for background; --reference is legacy-only"
-        )
-    strong = (
-        a.strong_threshold
-        if a.strong_threshold is not None
-        else (0.001 if engine_mode else 0.05)
-    )
+    strong = a.strong_threshold if a.strong_threshold is not None else 0.001
     if not 0 < a.threshold <= strong <= 1:
         p.error("Thresholds must satisfy 0 < candidate <= strong <= 1")
-    ev = (
-        EngineGlowPipeline(roi, not a.no_auto_viewport)
-        if engine_mode
-        else ImageEvidence(roi, 1 if a.reference else 8)
-    )
-    ref_shape = None
-    if a.reference:
-        ref = cv2.imread(str(a.reference))
-        if ref is None:
-            raise FileNotFoundError(a.reference)
-        ref_shape = ref.shape
-        ev.update(ref)
-    fsm = (
-        make_engine_fsm(a.threshold, strong)
-        if engine_mode
-        else IgnitionFSM(a.threshold, strong=strong)
-    )
+    ev = EngineGlowPipeline(roi)
+    fsm = make_engine_fsm(a.threshold, strong)
     rows = []
     updates = []
     active = {}
@@ -100,19 +68,16 @@ def main():
             int(x["sample_index"]) for x in json.loads(a.corrections.read_text())
         }
     for i, file in enumerate(files):
-        bgr = cv2.imread(str(file))
+        bgr = cv2.imdecode(np.frombuffer(file.read_bytes(), np.uint8), cv2.IMREAD_COLOR)
         if bgr is None:
             raise FileNotFoundError(file)
-        if ref_shape is not None and bgr.shape != ref_shape:
-            raise ValueError("Reference and all images must match dimensions")
-        if engine_mode:
-            bgr = cv2.resize(bgr, (480, 270), interpolation=cv2.INTER_LINEAR)
+        bgr = cv2.resize(bgr, (480, 270), interpolation=cv2.INTER_LINEAR)
         features = ev.update(bgr)
         state = fsm.update(
-            features["score"] if engine_mode else features[a.method + "_score"],
+            features["score"],
             i / a.fps,
             features["ready"],
-            features["scene_cut"],
+            False,
             features["baseline_return"],
             i in corrections,
         )
@@ -138,8 +103,8 @@ def main():
         "updates": updates,
         "predictions": rows,
         "score_is_probability": False,
-        "detector_mode": a.detector_mode,
-        "notes": "Engine mode checks initial engine glow and bright cores, without requiring liftoff. interval_detected is only an eventual-hit summary; updates give actual confirmation times, never backdated. Need an ignition-free background prefix (50 frames in engine mode).",
+        "detector_mode": "engine_glow",
+        "notes": "Checks initial engine glow and bright cores inside the calibrated ROI, without requiring liftoff. interval_detected is only an eventual-hit summary; updates give actual confirmation times, never backdated. Need an ignition-free background prefix (50 frames).",
     }
     a.out.write_text(json.dumps(output, indent=2, ensure_ascii=False))
     print(

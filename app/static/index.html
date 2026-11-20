@@ -213,12 +213,8 @@
         <p class="field-help">配置应用于下一次监测。调整前请先停止当前任务。</p>
         <fieldset>
           <legend>检测区域</legend>
-          <label for="detector-mode">识别模式</label>
-          <select id="detector-mode"><option value="engine_glow">发动机初始火光</option><option value="legacy">旧版宽区域检测</option></select>
-          <label class="switch-label"><input id="auto-viewport" type="checkbox">自动定位 SpaceLens 主画面</label>
-          <p class="field-help">新模式在主画面内检查喷口区域；首次接入约 5 秒、切镜后约 2 秒建立背景。</p>
           <p class="field-help">
-            归一化坐标 0–1；新模式相对主画面填写，框住喷口和邻近照亮区域。
+            归一化坐标 0–1；框住喷口与邻近照亮区域。识别只使用此区域，不再自动取景。
           </p>
           <div class="four-col">
             <label
@@ -250,33 +246,6 @@
                 id="roi-3"
                 type="number"
                 step=".01"
-                min="0"
-                max="1"
-                required
-            /></label>
-          </div>
-          <div class="three-col">
-            <label
-              >候选阈值<input
-                id="candidate-threshold"
-                type="number"
-                step="any"
-                min=".000001"
-                max="1"
-                required /></label
-            ><label
-              >确认阈值<input
-                id="strong-threshold"
-                type="number"
-                step="any"
-                min=".000001"
-                max="1"
-                required /></label
-            ><label
-              >暖色阈值<input
-                id="warm-threshold"
-                type="number"
-                step="any"
                 min="0"
                 max="1"
                 required

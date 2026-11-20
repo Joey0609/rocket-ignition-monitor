@@ -7,7 +7,6 @@ import subprocess
 import time
 import uuid
 from pathlib import Path
-from typing import Literal
 
 from fastapi import (
     FastAPI,
@@ -18,11 +17,19 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
 )
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, ValidationError, model_validator
 
-from .core import DEFAULTS, Monitor, Store, validate_stream
+from .core import (
+    DEFAULTS,
+    Monitor,
+    Store,
+    detection_window,
+    parse_local_time,
+    validate_stream,
+)
+from .multi import MultiMonitor
 
 ROOT = Path(__file__).parent
 DATA = Path(os.getenv("DATA_DIR", "./data")).resolve()
@@ -39,6 +46,7 @@ if not os.getenv("ADMIN_TOKEN"):
     token_path.chmod(0o600)
 store = Store(DATA)
 monitor = Monitor(store)
+multi = MultiMonitor(store)
 sessions = {}
 login_attempts = {}
 
@@ -49,9 +57,12 @@ async def lifespan(app):
         f"Ignition Monitor: admin token is in {token_path} (or ADMIN_TOKEN environment variable)",
         flush=True,
     )
+    await asyncio.to_thread(multi.start_scheduler)
     yield
     await asyncio.to_thread(monitor.stop)
     monitor.commands.close()
+    await asyncio.to_thread(multi.shutdown)
+    await asyncio.to_thread(multi.stop)
 
 
 app = FastAPI(
@@ -65,8 +76,18 @@ app = FastAPI(
 
 @app.middleware("http")
 async def security(request: Request, call_next):
-    if request.url.path.startswith("/api/") or request.url.path == "/preview.mjpg":
-        if request.url.path not in ("/api/login", "/api/health"):
+    if request.url.path.startswith("/api/") or request.url.path == "/preview.mjpg" or request.url.path.startswith("/multi-preview/"):
+        demo_endpoint = request.url.path.startswith("/api/multi/") or request.url.path.startswith("/multi-preview/")
+        if demo_endpoint:
+            # The unauthenticated demonstration controls are local-only.
+            import ipaddress
+            try:
+                local_client = ipaddress.ip_address(request.client.host).is_loopback
+            except (ValueError, AttributeError):
+                local_client = False
+            if not local_client:
+                return JSONResponse({"detail": "演示监测台仅允许本机访问"}, status_code=403)
+        if not demo_endpoint and request.url.path not in ("/api/login", "/api/health"):
             if not authorized(
                 request.cookies.get("ignition_session"),
                 request.headers.get("authorization"),
@@ -79,10 +100,11 @@ async def security(request: Request, call_next):
     response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
+    frame_sources = " ".join(dict.fromkeys([multi.base, "http://127.0.0.1:5000", "http://localhost:5000"]))
     response.headers["Content-Security-Policy"] = (
-        "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'"
+        f"default-src 'self'; img-src 'self' data: blob:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-src {frame_sources}; frame-ancestors 'none'"
     )
-    if request.url.path.startswith("/api/") or request.url.path == "/preview.mjpg":
+    if request.url.path.startswith("/api/") or request.url.path == "/preview.mjpg" or request.url.path.startswith("/multi-preview/"):
         response.headers["Cache-Control"] = "no-store"
     return response
 
@@ -152,17 +174,14 @@ async def config():
 
 
 class Config(BaseModel):
-    detector_mode: Literal["engine_glow", "legacy"] = "engine_glow"
     engine_roi: list[float] = Field(
         default=DEFAULTS["engine_roi"], min_length=4, max_length=4
     )
     engine_candidate_threshold: float = Field(default=0.0005, gt=0, le=1)
     engine_strong_threshold: float = Field(default=0.001, gt=0, le=1)
-    auto_viewport: bool = True
-    roi: list[float] = Field(default=DEFAULTS["roi"], min_length=4, max_length=4)
-    candidate_threshold: float = Field(default=0.0005, gt=0, le=1)
-    strong_threshold: float = Field(default=0.01, gt=0, le=1)
-    min_warm_score: float = Field(default=0.0003, ge=0, le=1)
+    detect_window_enabled: bool = False
+    detect_window_start: str = Field(default="", max_length=32)
+    detect_window_end: str = Field(default="", max_length=32)
     commands_enabled: bool = False
     confirm_command: str = Field(default="", max_length=4096)
     retract_command: str = Field(default="", max_length=4096)
@@ -170,23 +189,25 @@ class Config(BaseModel):
 
     @model_validator(mode="after")
     def valid(self):
-        x1, y1, x2, y2 = self.roi
+        x1, y1, x2, y2 = self.engine_roi
         if not (
-            0 <= x1 < x2 <= 1 and 0 <= y1 < y2 <= 1 and (x2 - x1) * (y2 - y1) < 0.98
+            0 <= x1 < x2 <= 1
+            and 0 <= y1 < y2 <= 1
+            and (x2 - x1) * (y2 - y1) < 0.98
         ):
             raise ValueError("ROI must leave background outside")
-        ex1, ey1, ex2, ey2 = self.engine_roi
-        if not (
-            0 <= ex1 < ex2 <= 1
-            and 0 <= ey1 < ey2 <= 1
-            and (ex2 - ex1) * (ey2 - ey1) < 0.98
-        ):
-            raise ValueError("Engine ROI must leave background outside")
-        if (
-            self.strong_threshold < self.candidate_threshold
-            or self.engine_strong_threshold < self.engine_candidate_threshold
-        ):
+        if self.engine_strong_threshold < self.engine_candidate_threshold:
             raise ValueError("strong threshold must be >= candidate threshold")
+        if self.detect_window_enabled:
+            try:
+                start = parse_local_time(self.detect_window_start)
+                end = parse_local_time(self.detect_window_end)
+            except ValueError as exc:
+                raise ValueError(str(exc)) from exc
+            if start is None or end is None:
+                raise ValueError("请设置识别时间范围的开始与结束时间")
+            if end <= start:
+                raise ValueError("识别时间范围的结束时间必须晚于开始时间")
         return self
 
 
@@ -196,6 +217,7 @@ async def save_config(body: Config):
         raise HTTPException(409, "请先停止监测再修改配置")
     store.save(body.model_dump())
     store.event("config_saved")
+    await asyncio.to_thread(multi.tick)
     return {"ok": True}
 
 
@@ -338,6 +360,138 @@ async def websocket(ws: WebSocket):
     except (WebSocketDisconnect, RuntimeError):
         pass
 
+
+
+class CountdownLogin(BaseModel):
+    username: str = Field(max_length=128)
+    password: str = Field(max_length=256)
+
+class CountdownConfig(BaseModel):
+    host: str = Field(min_length=1, max_length=255)
+    port: int = Field(ge=1, le=65535)
+
+@app.put("/api/multi/link-config")
+async def multi_link_config(body: CountdownConfig):
+    try:
+        return await asyncio.to_thread(multi.set_link_config, body.host, body.port)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+@app.post("/api/multi/login")
+async def multi_login(body: CountdownLogin):
+    try:
+        await asyncio.to_thread(multi.login, body.username, body.password)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return {"ok": True}
+
+@app.post("/api/multi/start")
+async def multi_start():
+    try:
+        return await asyncio.to_thread(multi.start)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+@app.post("/api/multi/stop")
+async def multi_stop():
+    await asyncio.to_thread(multi.stop)
+    return multi.snapshot()
+
+class ChannelToggle(BaseModel):
+    enabled: bool
+
+@app.put("/api/multi/detection")
+async def multi_detection(body: ChannelToggle):
+    try:
+        return await asyncio.to_thread(multi.set_all_detection, body.enabled)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+@app.put("/api/multi/channel/{index}")
+async def multi_channel(index: int, body: ChannelToggle):
+    try:
+        return await asyncio.to_thread(multi.set_channel, index, body.enabled)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+class ROIUpdate(BaseModel):
+    roi: list[float] = Field(min_length=4, max_length=4)
+
+@app.put("/api/multi/roi/{index}")
+async def multi_roi(index: int, body: ROIUpdate):
+    try:
+        return await asyncio.to_thread(multi.set_roi, index, body.roi)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+@app.post("/api/multi/reset")
+async def multi_reset():
+    try:
+        return await asyncio.to_thread(multi.reset)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc))
+
+class DetectWindow(BaseModel):
+    enabled: bool
+    start: str = Field(default="", max_length=32)
+    end: str = Field(default="", max_length=32)
+
+@app.put("/api/multi/detect-window")
+async def multi_detect_window(body: DetectWindow):
+    merged = {
+        **store.config,
+        "detect_window_enabled": body.enabled,
+        "detect_window_start": body.start.strip(),
+        "detect_window_end": body.end.strip(),
+    }
+    try:
+        saved = Config(**merged).model_dump()
+    except ValidationError as exc:
+        message = exc.errors()[0].get("msg", "识别时间范围无效")
+        raise HTTPException(400, message.removeprefix("Value error, ")) from exc
+    store.save(saved)
+    store.event(
+        "detect_window_saved",
+        enabled=saved["detect_window_enabled"],
+        start=saved["detect_window_start"],
+        end=saved["detect_window_end"],
+    )
+    snapshot = await asyncio.to_thread(multi.tick) or multi.snapshot()
+    return {"ok": True, "window": detection_window(saved), "status": snapshot}
+
+@app.get("/api/multi/status")
+async def multi_status():
+    return multi.snapshot()
+
+@app.get("/api/multi/frame/{index}")
+async def multi_frame(index: int):
+    channel = multi.get(index)
+    if channel is None:
+        return Response(status_code=204)
+    with channel.lock:
+        jpeg = channel.jpeg if channel.status["phase"] == "running" else None
+    return Response(content=jpeg, media_type="image/jpeg") if jpeg else Response(status_code=204)
+
+
+@app.get("/multi-preview/{index}")
+async def multi_preview(index: int, request: Request):
+    async def frames():
+        previous = None
+        while not await request.is_disconnected():
+            channel = multi.get(index)
+            if channel:
+                with channel.lock:
+                    jpeg, seq = channel.jpeg, channel.frame_id
+                identity = (id(channel), seq)
+                if jpeg and identity != previous:
+                    previous = identity
+                    yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpeg + b"\r\n"
+            await asyncio.sleep(0.1)
+    return StreamingResponse(frames(), media_type="multipart/x-mixed-replace; boundary=frame")
+
+@app.get("/multi")
+async def multi_page():
+    return FileResponse(ROOT / "static/multi.html")
 
 @app.get("/")
 async def index():

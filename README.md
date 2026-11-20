@@ -116,3 +116,9 @@ python run_images.py /path/to/images --roi 0.47,0.79,0.55,0.91 --out result.json
 ```
 
 官方参考：[FastAPI 流式响应](https://fastapi.tiangolo.com/advanced/custom-response/#streamingresponse)、[WebSocket](https://fastapi.tiangolo.com/advanced/websockets/)、[FFmpeg 协议](https://ffmpeg.org/ffmpeg-protocols.html)、[fps filter](https://ffmpeg.org/ffmpeg-filters.html#fps)、[MediaMTX 安装](https://mediamtx.org/docs/kickoff/install)。
+
+## 多路点火监测台
+
+安装 Python 依赖和 FFmpeg 后，双击 `启动点火监测台.bat`，打开 http://127.0.0.1:8000/multi 。多路演示页面无需管理令牌，仅允许本机访问。视频源按 `source.txt` 的名称、地址交替排列，最多六路。
+
+在监测台登录倒计时管理员账号并开始监测。任一路确认点火后，本次监测只向本机 5000 端口的 `/api/ignition` 发送一次；页面显示倒计时接口接受或拒绝的结果。启动新一轮监测会重置点火锁定。倒计时需先启动并设置发射时间；未登录、会话失效或接口拒绝时不会自动重试。实时检测区域仍采用现有单路配置，实际机位须先验证；不能保证无误报或漏报。
