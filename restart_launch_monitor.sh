@@ -1,7 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-cd "$(dirname "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "$SCRIPT_DIR/app/main.py" ]]; then
+  APP_DIR="$SCRIPT_DIR"
+elif [[ -f "$SCRIPT_DIR/rocket-ignition-monitor/app/main.py" ]]; then
+  APP_DIR="$SCRIPT_DIR/rocket-ignition-monitor"
+else
+  echo "[ERROR] Could not locate app/main.py in $SCRIPT_DIR or $SCRIPT_DIR/rocket-ignition-monitor" >&2
+  exit 1
+fi
+cd "$APP_DIR"
 
 # Load .env if present
 if [[ -f .env ]]; then
@@ -22,10 +31,12 @@ mkdir -p "$DATA_DIR"
 
 if [[ -x .venv/bin/python ]]; then
   PYTHON_BIN=".venv/bin/python"
+elif [[ -x venv/bin/python ]]; then
+  PYTHON_BIN="venv/bin/python"
 elif command -v python3 >/dev/null 2>&1; then
   PYTHON_BIN="$(command -v python3)"
 else
-  echo "[ERROR] Python not found (.venv/bin/python or python3)." >&2
+  echo "[ERROR] Python not found (.venv/bin/python, venv/bin/python, or python3)." >&2
   exit 1
 fi
 
@@ -46,7 +57,6 @@ collect_pids() {
     done < <(pgrep -f "uvicorn.*app\.main:app" || true)
   fi
 
-  # Deduplicate
   if ((${#pids[@]} > 0)); then
     printf '%s\n' "${pids[@]}" | sort -u
   fi
@@ -87,7 +97,7 @@ fi
 
 rm -f "$PID_FILE"
 
-echo "[INFO] Starting uvicorn on ${HOST}:${PORT}..."
+echo "[INFO] Starting uvicorn in $APP_DIR on ${HOST}:${PORT}..."
 nohup "$PYTHON_BIN" -m uvicorn app.main:app \
   --host "$HOST" \
   --port "$PORT" \
@@ -97,13 +107,28 @@ nohup "$PYTHON_BIN" -m uvicorn app.main:app \
 NEW_PID=$!
 echo "$NEW_PID" > "$PID_FILE"
 
-sleep 2
-if kill -0 "$NEW_PID" 2>/dev/null; then
-  echo "[OK] Service started successfully (PID: $NEW_PID)."
-  echo "[OK] Log file: $LOG_FILE"
-else
-  echo "[ERROR] Service failed to start. Recent logs:" >&2
-  tail -n 30 "$LOG_FILE" >&2 || true
-  rm -f "$PID_FILE"
-  exit 1
-fi
+check_health() {
+  if command -v curl >/dev/null 2>&1; then
+    curl -sf "http://127.0.0.1:${PORT}/api/health" >/dev/null 2>&1
+  else
+    "$PYTHON_BIN" -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:${PORT}/api/health', timeout=2)" >/dev/null 2>&1
+  fi
+}
+
+for _ in $(seq 1 30); do
+  if ! kill -0 "$NEW_PID" 2>/dev/null; then
+    echo "[ERROR] Service exited unexpectedly. Recent logs:" >&2
+    tail -n 30 "$LOG_FILE" >&2 || true
+    rm -f "$PID_FILE"
+    exit 1
+  fi
+  if check_health; then
+    echo "[OK] Service is ready (PID: $NEW_PID, http://127.0.0.1:${PORT}/api/health)."
+    echo "[OK] Log file: $APP_DIR/$LOG_FILE"
+    exit 0
+  fi
+  sleep 1
+done
+
+echo "[WARN] Health check timed out after 30s, but process $NEW_PID is still running. Check $APP_DIR/$LOG_FILE."
+exit 1
