@@ -21,7 +21,7 @@ if [[ -f .env ]]; then
 fi
 
 HOST="${HOST:-0.0.0.0}"
-PORT="${PORT:-8000}"
+PORT="${PORT:-5001}"
 WORKERS="${WORKERS:-1}"
 DATA_DIR="${DATA_DIR:-./data}"
 LOG_FILE="${LOG_FILE:-${DATA_DIR}/server.log}"
