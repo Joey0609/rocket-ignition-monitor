@@ -28,14 +28,14 @@ class MultiMonitor:
         self.base = 'http://127.0.0.1:5000'
         self.link_host = '127.0.0.1'
         self.link_port = 5000
+        self.preview_host = '120.79.3.2'
         self.link_path = self.store.root / 'multi-link.json'
         try:
             saved_link = json.loads(self.link_path.read_text(encoding='utf-8'))
             if isinstance(saved_link, dict):
-                host, port = self._validate_link(saved_link.get('host', ''), saved_link.get('port', 0))
-                self.link_host = host
+                _, port = self._validate_link('127.0.0.1', saved_link.get('port', 0))
                 self.link_port = port
-                self.base = f'http://{host}:{port}'
+                self.base = f'http://127.0.0.1:{port}'
         except (OSError, ValueError):
             pass
         self.generation = 0
@@ -67,7 +67,9 @@ class MultiMonitor:
         return host, port
 
     def set_link_config(self, host, port):
-        host, port = self._validate_link(host, port)
+        # Backend countdown connection always uses local loopback 127.0.0.1.
+        _, port = self._validate_link('127.0.0.1', port)
+        host = '127.0.0.1'
         new_base = f'http://{host}:{port}'
         with self.lock:
             changed = new_base != self.base
@@ -358,6 +360,8 @@ class MultiMonitor:
                 'link_host': self.link_host,
                 'link_port': self.link_port,
                 'link_base': self.base,
+                'preview_host': self.preview_host,
+                'preview_base': f'http://{self.preview_host}:{self.link_port}',
                 'running': bool(monitors),
                 'window': window,
                 'scheduler_error': self.scheduler_error,

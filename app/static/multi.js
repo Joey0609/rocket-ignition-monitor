@@ -1,8 +1,20 @@
 'use strict';
 const $ = id => document.getElementById(id);
-let running=false, busy=false, channels=[], windowInfo=null, clockOffset=0, editingIndex=null, selection=null, dragStart=null, roiImageUrl=null, linkHost='127.0.0.1', linkPort=5000, linkBase='http://127.0.0.1:5000';
+let running=false, busy=false, authed=false, channels=[], windowInfo=null, clockOffset=0, editingIndex=null, selection=null, dragStart=null, roiImageUrl=null, linkHost='127.0.0.1', linkPort=5000, previewBase='http://120.79.3.2:5000';
 const states={IDLE:'待机',WARMUP:'建立背景',ARMED:'持续监测',VERIFYING:'疑似点火',CONFIRMED:'点火已确认',REVIEW:'点火已确认',PAUSED:'画面复核',COOLDOWN:'纠错冷却',STOPPED:'已停止',DETECTION_OFF:'识别已停止'};
-async function api(path,options={}){const response=await fetch('/api/'+path,{...options,headers:{'Content-Type':'application/json',...(options.headers||{})}});const data=await response.json();if(!response.ok)throw Error(data.detail||'请求失败');return data}
+async function api(path,options={}){const response=await fetch('/api/'+path,{...options,headers:{'Content-Type':'application/json',...(options.headers||{})}});const data=await response.json();if(!response.ok){const err=Error(data.detail||'请求失败');err.status=response.status;throw err}return data}
+function setAuth(ok){authed=ok;$('login-view').hidden=ok;$('dashboard').hidden=!ok;if(!ok)$('login-password').focus()}
+$('login-form').onsubmit=async e=>{
+  e.preventDefault();$('login-error').textContent='';
+  const password=$('login-password').value;
+  try{
+    await api('login',{method:'POST',body:JSON.stringify({password})});
+    $('login-password').value='';
+    setAuth(true);
+    await refresh();
+  }catch(err){$('login-error').textContent=err.message}
+};
+$('logout-btn').onclick=async()=>{try{await api('logout',{method:'POST'})}catch{}setAuth(false)};
 function clockNow(){return Date.now()/1000-clockOffset}
 function remain(seconds){const t=Math.max(0,Math.ceil(seconds||0));const h=Math.floor(t/3600),m=Math.floor(t/60)%60,s=t%60;return [h,m,s].map(v=>String(v).padStart(2,'0')).join(':')}
 function renderWindow(){
@@ -39,10 +51,10 @@ $('detect-form').onsubmit=async e=>{
     $('detect-dialog').close();await refresh();
   }catch(err){$('detect-error').textContent=err.message}
 };
-function openLinkDialog(focusField){$('link-host').value=linkHost;$('link-port').value=String(linkPort);$('link-error').textContent='';$('link-dialog').showModal();if(focusField)$(focusField).focus()}
-$('link-open').onclick=()=>openLinkDialog('username');$('link-config-open').onclick=()=>openLinkDialog('link-host');$('close-dialog').onclick=()=>$('link-dialog').close();$('link-dialog').onclick=e=>{if(e.target===$('link-dialog'))$('link-dialog').close()};
-$('save-link-config').onclick=async()=>{$('link-error').textContent='';const host=$('link-host').value.trim(),port=Number($('link-port').value);try{await api('multi/link-config',{method:'PUT',body:JSON.stringify({host,port})});$('link-dialog').close();await refresh()}catch(err){$('link-error').textContent=err.message}};
-$('link-form').onsubmit=async e=>{e.preventDefault();$('link-error').textContent='';const host=$('link-host').value.trim(),port=Number($('link-port').value),username=$('username').value.trim(),password=$('password').value;if(!username||!password){$('link-error').textContent='请输入管理员账号和密码';return}try{if(host!==linkHost||port!==linkPort)await api('multi/link-config',{method:'PUT',body:JSON.stringify({host,port})});await api('multi/login',{method:'POST',body:JSON.stringify({username,password})});$('password').value='';$('link-dialog').close();await refresh()}catch(err){$('link-error').textContent=err.message}};
+function openLinkDialog(focusField){$('link-host').value='127.0.0.1';$('link-port').value=String(linkPort);$('link-error').textContent='';$('link-dialog').showModal();if(focusField)$(focusField).focus()}
+$('link-open').onclick=()=>openLinkDialog('username');$('link-config-open').onclick=()=>openLinkDialog('link-port');$('close-dialog').onclick=()=>$('link-dialog').close();$('link-dialog').onclick=e=>{if(e.target===$('link-dialog'))$('link-dialog').close()};
+$('save-link-config').onclick=async()=>{$('link-error').textContent='';const port=Number($('link-port').value);try{await api('multi/link-config',{method:'PUT',body:JSON.stringify({host:'127.0.0.1',port})});$('link-dialog').close();await refresh()}catch(err){$('link-error').textContent=err.message}};
+$('link-form').onsubmit=async e=>{e.preventDefault();$('link-error').textContent='';const port=Number($('link-port').value),username=$('username').value.trim(),password=$('password').value;if(!username||!password){$('link-error').textContent='请输入管理员账号和密码';return}try{if(port!==linkPort)await api('multi/link-config',{method:'PUT',body:JSON.stringify({host:'127.0.0.1',port})});await api('multi/login',{method:'POST',body:JSON.stringify({username,password})});$('password').value='';$('link-dialog').close();await refresh()}catch(err){$('link-error').textContent=err.message}};
 $('reset-ignition').onclick=async()=>{if(busy)return;busy=true;$('reset-ignition').disabled=true;try{await api('multi/reset',{method:'POST'});await refresh()}catch(e){$('control-error').textContent=e.message}finally{busy=false;$('reset-ignition').disabled=!running}};
 function card(index){const div=document.createElement('article');div.className='channel panel';div.innerHTML='<div class="channel-top"><span class="signal-dot" role="img" aria-label="未监测" title="未监测"></span><strong></strong><span class="badge"></span><span class="metric"></span><button class="channel-toggle" type="button">暂停该路</button><button class="record-toggle" type="button">开始录制</button><button class="roi-open" type="button">标定 ROI</button></div><div class="screen"><span>等待信号</span><img alt="" hidden draggable="false"><div class="roi" hidden><span>ROI</span></div></div>';div.querySelector('img').ondragstart=e=>e.preventDefault();div.querySelector('.roi-open').onclick=()=>openROI(index);div.querySelector('.channel-toggle').onclick=()=>toggleChannel(index,div);div.querySelector('.record-toggle').onclick=()=>toggleRecording(index,div);return div}
 async function toggleRecording(index,card){
@@ -61,6 +73,7 @@ async function toggleChannel(index,card){
 }
 async function refresh(){try{
   const data=await api('multi/status');
+  if(!authed)setAuth(true);
   $('connection').textContent=data.scheduler_error?'● 画面接入失败：'+data.scheduler_error:'● 服务已连接';
   $('ignition').textContent=data.triggered?'点火已确认':'等待点火';
   $('ignition').parentElement.classList.toggle('fired',data.triggered);
@@ -69,7 +82,7 @@ async function refresh(){try{
   $('link-status').textContent=data.link_status;
   if(data.link_host)linkHost=data.link_host;
   if(data.link_port)linkPort=data.link_port;
-  if(data.link_base&&data.link_base!==linkBase){linkBase=data.link_base;$('countdown-window').href=linkBase+'/';$('countdown-frame').src=linkBase+'/'}
+  if(data.preview_base&&data.preview_base!==previewBase){previewBase=data.preview_base;$('countdown-window').href=previewBase+'/';$('countdown-frame').src=previewBase+'/'}
   windowInfo=data.window||null;
   if(windowInfo)clockOffset=Date.now()/1000-windowInfo.now;
   renderWindow();
@@ -109,7 +122,7 @@ async function refresh(){try{
     roi.hidden=!region;
     if(region)Object.assign(roi.style,{left:region[0]*100+'%',top:region[1]*100+'%',width:(region[2]-region[0])*100+'%',height:(region[3]-region[1])*100+'%'});
   });
-}catch(e){$('connection').textContent='● 服务连接中断'}}
+}catch(e){if(e.status===401){setAuth(false);return}$('connection').textContent='● 服务连接中断'}}
 const roiFields=['roi-x1','roi-y1','roi-x2','roi-y2'];
 function drawSelection(){
   const box=$('roi-selection');box.hidden=!selection;
@@ -140,6 +153,7 @@ $('roi-editor').onpointerup=()=>{dragStart=null};$('roi-editor').onpointercancel
 roiFields.forEach(id=>$(id).onchange=()=>{const values=roiFields.map(key=>Number($(key).value));if(values.every(Number.isFinite)){selection=values;drawSelection()}});
 $('roi-save').onclick=async()=>{const values=roiFields.map(id=>Number($(id).value));const [x1,y1,x2,y2]=values;if(!values.every(Number.isFinite)||x1<0||y1<0||x2>1||y2>1||x1>=x2||y1>=y2||(x2-x1)*(y2-y1)>=.98){$('roi-error').textContent='请选择有效的检测区域';return}const button=$('roi-save');button.disabled=true;try{await api('multi/roi/'+editingIndex,{method:'PUT',body:JSON.stringify({roi:values})});closeROI();await refresh()}catch(e){$('roi-error').textContent=e.message}finally{button.disabled=false}};
 async function updateFrames(){
+  if(!authed)return;
   await Promise.all([...document.querySelectorAll('.channel img')].map(async(img,index)=>{
     if(img.dataset.live!=='1'||img.dataset.loading)return;
     img.dataset.loading='1';
@@ -155,4 +169,4 @@ async function updateFrames(){
   }));
 }
 new ResizeObserver(entries=>{document.documentElement.style.setProperty('--video-height',entries[0].contentRect.height+'px')}).observe(document.querySelector('.video-area'));
-refresh();setInterval(refresh,1000);setInterval(updateFrames,200);setInterval(renderWindow,250);
+refresh();setInterval(()=>{if(authed)refresh()},1000);setInterval(updateFrames,200);setInterval(renderWindow,250);

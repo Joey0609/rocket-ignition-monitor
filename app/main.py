@@ -38,13 +38,7 @@ DATA.mkdir(parents=True, exist_ok=True)
 DATA.chmod(0o700)
 UPLOADS = DATA / "uploads"
 UPLOADS.mkdir(exist_ok=True)
-token_path = DATA / "admin-token"
-TOKEN = os.getenv("ADMIN_TOKEN") or (
-    token_path.read_text().strip() if token_path.exists() else secrets.token_urlsafe(32)
-)
-if not os.getenv("ADMIN_TOKEN"):
-    token_path.write_text(TOKEN)
-    token_path.chmod(0o600)
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "admin123")
 store = Store(DATA)
 monitor = Monitor(store)
 multi = MultiMonitor(store)
@@ -54,10 +48,6 @@ login_attempts = {}
 
 @contextlib.asynccontextmanager
 async def lifespan(app):
-    print(
-        f"Ignition Monitor: admin token is in {token_path} (or ADMIN_TOKEN environment variable)",
-        flush=True,
-    )
     await asyncio.to_thread(multi.start_scheduler)
     yield
     await asyncio.to_thread(monitor.stop)
@@ -78,17 +68,7 @@ app = FastAPI(
 @app.middleware("http")
 async def security(request: Request, call_next):
     if request.url.path.startswith("/api/") or request.url.path == "/preview.mjpg" or request.url.path.startswith("/multi-preview/"):
-        demo_endpoint = request.url.path.startswith("/api/multi/") or request.url.path.startswith("/multi-preview/")
-        if demo_endpoint:
-            # The unauthenticated demonstration controls are local-only.
-            import ipaddress
-            try:
-                local_client = ipaddress.ip_address(request.client.host).is_loopback
-            except (ValueError, AttributeError):
-                local_client = False
-            if not local_client:
-                return JSONResponse({"detail": "演示监测台仅允许本机访问"}, status_code=403)
-        if not demo_endpoint and request.url.path not in ("/api/login", "/api/health"):
+        if request.url.path not in ("/api/login", "/api/health"):
             if not authorized(
                 request.cookies.get("ignition_session"),
                 request.headers.get("authorization"),
@@ -101,7 +81,13 @@ async def security(request: Request, call_next):
     response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
-    frame_sources = " ".join(dict.fromkeys([multi.base, "http://127.0.0.1:5000", "http://localhost:5000"]))
+    frame_sources = " ".join(dict.fromkeys([
+        f"http://120.79.3.2:{multi.link_port}",
+        "http://120.79.3.2:5000",
+        multi.base,
+        "http://127.0.0.1:5000",
+        "http://localhost:5000",
+    ]))
     response.headers["Content-Security-Policy"] = (
         f"default-src 'self'; img-src 'self' data: blob:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-src {frame_sources}; frame-ancestors 'none'"
     )
@@ -112,12 +98,13 @@ async def security(request: Request, call_next):
 
 def authorized(cookie, bearer=None):
     if bearer and bearer.startswith("Bearer "):
-        return secrets.compare_digest(bearer[7:].encode(), TOKEN.encode())
+        return secrets.compare_digest(bearer[7:].encode(), ADMIN_PASSWORD.encode())
     return cookie in sessions and sessions[cookie] > time.time()
 
 
 class Login(BaseModel):
-    token: str = Field(max_length=256)
+    password: str = Field(default="", max_length=256)
+    token: str = Field(default="", max_length=256)
 
 
 @app.post("/api/login")
@@ -128,8 +115,9 @@ async def login(body: Login, request: Request):
     if len(attempts) >= 10:
         raise HTTPException(429, "尝试次数过多，请稍后重试")
     login_attempts[ip] = attempts + [now]
-    if not secrets.compare_digest(body.token.encode(), TOKEN.encode()):
-        raise HTTPException(401, "管理令牌不正确")
+    supplied = body.password or body.token
+    if not supplied or not secrets.compare_digest(supplied.encode(), ADMIN_PASSWORD.encode()):
+        raise HTTPException(401, "密码不正确")
     for expired in [key for key, expiry in sessions.items() if expiry <= now]:
         sessions.pop(expired, None)
     session = secrets.token_urlsafe(32)
@@ -493,13 +481,10 @@ async def multi_preview(index: int, request: Request):
             await asyncio.sleep(0.1)
     return StreamingResponse(frames(), media_type="multipart/x-mixed-replace; boundary=frame")
 
+@app.get("/")
 @app.get("/multi")
 async def multi_page():
     return FileResponse(ROOT / "static/multi.html")
-
-@app.get("/")
-async def index():
-    return FileResponse(ROOT / "static/index.html")
 
 
 app.mount("/static", StaticFiles(directory=ROOT / "static"), name="static")
