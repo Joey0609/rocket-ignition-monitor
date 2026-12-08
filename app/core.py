@@ -16,7 +16,6 @@ from urllib.parse import urlsplit
 import cv2
 import numpy as np
 
-from .camera_guard import CameraGuard
 from .engine_glow import EngineGlowPipeline, make_engine_fsm
 
 DEFAULTS = {
@@ -66,6 +65,17 @@ def format_local_time(epoch):
     return datetime.fromtimestamp(epoch).strftime("%Y-%m-%dT%H:%M:%S")
 
 
+def validate_roi(roi):
+    if len(roi) != 4:
+        raise ValueError("检测区域坐标无效")
+    x1, y1, x2, y2 = roi
+    if not (0 <= x1 < x2 <= 1 and 0 <= y1 < y2 <= 1 and (x2 - x1) * (y2 - y1) < 0.98):
+        raise ValueError("检测区域坐标无效")
+    if round(x2 * 480) - round(x1 * 480) < 3 or round(y2 * 270) - round(y1 * 270) < 3:
+        raise ValueError("检测区域太小，请重新标定")
+    return roi
+
+
 def detection_window(config, now=None):
     """Describe the recognition window and the phase inside it."""
     now = time.time() if now is None else now
@@ -78,7 +88,7 @@ def detection_window(config, now=None):
     except ValueError:
         start = end = None
     info = {
-        "enabled": enabled and start is not None and end is not None,
+        "enabled": enabled,
         "start_ts": start,
         "end_ts": end,
         "now": now,
@@ -87,6 +97,10 @@ def detection_window(config, now=None):
         "state": "unset",
     }
     if not info["enabled"]:
+        return info
+    if start is None or end is None:
+        info["state"] = "invalid"
+        info["error"] = "识别时间范围无效，请重新设置"
         return info
     if now < start:
         info["state"] = "waiting"
@@ -216,7 +230,7 @@ class Commands:
                 if self.closed:
                     raise RuntimeError("server shutting down")
                 proc = subprocess.Popen(
-                    ["/bin/sh", "-c", command],
+                    ([os.environ.get("COMSPEC", "cmd.exe"), "/d", "/s", "/c", command] if os.name == "nt" else ["/bin/sh", "-c", command]),
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     env=env,
@@ -253,6 +267,10 @@ class Commands:
 
     @staticmethod
     def kill(proc):
+        if os.name == "nt":
+            if proc.poll() is None:
+                subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            return
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
@@ -397,6 +415,13 @@ class Monitor:
             return self.snapshot()
 
     def _run(self, source, is_stream, job, config):
+        try:
+            validate_roi(config["engine_roi"])
+        except (ValueError, TypeError, KeyError) as exc:
+            with self.lock:
+                self.status.update(phase="error", state="PAUSED", event=None, error=str(exc) or "检测区域无效")
+            self.store.event("error", job_id=job, message=str(exc))
+            return
         cv2.setNumThreads(1)
         count = 0
         started = time.monotonic()

@@ -34,3 +34,4 @@ dialog[open]::backdrop{background:#020609bb}
 .window-row input{margin-top:4px;padding:8px}
 .switch-label{display:flex;align-items:center;gap:8px;margin:2px 0 0;font-size:13px;color:#d5e8e0}
 .switch-label input{width:16px;height:16px;accent-color:#b9f768}
+.record-toggle{background:transparent;color:#d5e8e0;border:1px solid #516747;border-radius:4px;padding:5px 9px;font-size:12px;white-space:nowrap;transition:color .2s,border-color .2s,background .2s}.record-toggle.recording{color:#ffb5ae;border-color:#cf665e;background:#462522}.record-toggle:disabled{opacity:.5}

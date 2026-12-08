@@ -9,6 +9,7 @@ function renderWindow(){
   const el=$('detect-state');if(!el)return;
   el.className='detect-state';
   if(!windowInfo)return;
+  if(windowInfo.state==='invalid'){el.textContent=windowInfo.error||'识别时间范围无效';el.classList.add('ended');return}
   if(!windowInfo.enabled){el.textContent='正在监测';el.classList.add('active');return}
   const now=clockNow();
   if(windowInfo.state==='waiting'){el.textContent='距开始 '+remain(windowInfo.start_ts-now);el.classList.add('waiting')}
@@ -43,7 +44,13 @@ $('link-open').onclick=()=>openLinkDialog('username');$('link-config-open').oncl
 $('save-link-config').onclick=async()=>{$('link-error').textContent='';const host=$('link-host').value.trim(),port=Number($('link-port').value);try{await api('multi/link-config',{method:'PUT',body:JSON.stringify({host,port})});$('link-dialog').close();await refresh()}catch(err){$('link-error').textContent=err.message}};
 $('link-form').onsubmit=async e=>{e.preventDefault();$('link-error').textContent='';const host=$('link-host').value.trim(),port=Number($('link-port').value),username=$('username').value.trim(),password=$('password').value;if(!username||!password){$('link-error').textContent='请输入管理员账号和密码';return}try{if(host!==linkHost||port!==linkPort)await api('multi/link-config',{method:'PUT',body:JSON.stringify({host,port})});await api('multi/login',{method:'POST',body:JSON.stringify({username,password})});$('password').value='';$('link-dialog').close();await refresh()}catch(err){$('link-error').textContent=err.message}};
 $('reset-ignition').onclick=async()=>{if(busy)return;busy=true;$('reset-ignition').disabled=true;try{await api('multi/reset',{method:'POST'});await refresh()}catch(e){$('control-error').textContent=e.message}finally{busy=false;$('reset-ignition').disabled=!running}};
-function card(index){const div=document.createElement('article');div.className='channel panel';div.innerHTML='<div class="channel-top"><span class="signal-dot" role="img" aria-label="未监测" title="未监测"></span><strong></strong><span class="badge"></span><span class="metric"></span><button class="channel-toggle" type="button">暂停该路</button><button class="roi-open" type="button">标定 ROI</button></div><div class="screen"><span>等待信号</span><img alt="" hidden draggable="false"><div class="roi" hidden><span>ROI</span></div></div>';div.querySelector('img').ondragstart=e=>e.preventDefault();div.querySelector('.roi-open').onclick=()=>openROI(index);div.querySelector('.channel-toggle').onclick=()=>toggleChannel(index,div);return div}
+function card(index){const div=document.createElement('article');div.className='channel panel';div.innerHTML='<div class="channel-top"><span class="signal-dot" role="img" aria-label="未监测" title="未监测"></span><strong></strong><span class="badge"></span><span class="metric"></span><button class="channel-toggle" type="button">暂停该路</button><button class="record-toggle" type="button">开始录制</button><button class="roi-open" type="button">标定 ROI</button></div><div class="screen"><span>等待信号</span><img alt="" hidden draggable="false"><div class="roi" hidden><span>ROI</span></div></div>';div.querySelector('img').ondragstart=e=>e.preventDefault();div.querySelector('.roi-open').onclick=()=>openROI(index);div.querySelector('.channel-toggle').onclick=()=>toggleChannel(index,div);div.querySelector('.record-toggle').onclick=()=>toggleRecording(index,div);return div}
+async function toggleRecording(index,card){
+  const button=card.querySelector('.record-toggle');if(button.dataset.busy)return;
+  button.dataset.busy='1';button.disabled=true;$('control-error').textContent='';
+  try{await api('multi/recording/'+index,{method:'PUT',body:JSON.stringify({enabled:channels[index]?.recording?.state!=='recording'})});await refresh()}
+  catch(e){$('control-error').textContent=e.message}finally{delete button.dataset.busy;await refresh()}
+}
 async function toggleChannel(index,card){
   if(!windowActive())return;
   const button=card.querySelector('.channel-toggle');if(button.dataset.busy)return;
@@ -54,7 +61,7 @@ async function toggleChannel(index,card){
 }
 async function refresh(){try{
   const data=await api('multi/status');
-  $('connection').textContent='● 服务已连接';
+  $('connection').textContent=data.scheduler_error?'● 画面接入失败：'+data.scheduler_error:'● 服务已连接';
   $('ignition').textContent=data.triggered?'点火已确认':'等待点火';
   $('ignition').parentElement.classList.toggle('fired',data.triggered);
   $('trigger-source').textContent=data.triggered?'触发画面：'+data.trigger_source:'';
@@ -87,10 +94,17 @@ async function refresh(){try{
     dot.title=signal;dot.setAttribute('aria-label',signal);
     el.querySelector('.roi-open').disabled=!live;
     img.hidden=!live;placeholder.hidden=live;
+    placeholder.textContent=c?.error||(connecting?'信号连接中':'等待信号');
     img.dataset.live=live?'1':'0';
     if(live&&c?.fps)el.querySelector('.metric').textContent=c.fps.toFixed(1)+' FPS · '+Number(c.score||0).toFixed(4);
     else el.querySelector('.metric').textContent='';
-    el.querySelector('.badge').textContent=states[c?.state]||c?.state||'';
+    const recording=c?.recording,recordButton=el.querySelector('.record-toggle');
+    const isRecording=recording?.state==='recording';
+    recordButton.textContent=isRecording?'停止录制':'开始录制';
+    recordButton.classList.toggle('recording',isRecording);
+    recordButton.disabled=!!recordButton.dataset.busy||(!live&&!isRecording);
+    recordButton.title=recording?.error||recording?.filename||'';
+    el.querySelector('.badge').textContent=recording?.error||states[c?.state]||c?.state||'';
     const region=active?c?.active_roi:null;
     roi.hidden=!region;
     if(region)Object.assign(roi.style,{left:region[0]*100+'%',top:region[1]*100+'%',width:(region[2]-region[0])*100+'%',height:(region[3]-region[1])*100+'%'});

@@ -28,6 +28,7 @@ from .core import (
     detection_window,
     parse_local_time,
     validate_stream,
+    validate_roi,
 )
 from .multi import MultiMonitor
 
@@ -189,13 +190,7 @@ class Config(BaseModel):
 
     @model_validator(mode="after")
     def valid(self):
-        x1, y1, x2, y2 = self.engine_roi
-        if not (
-            0 <= x1 < x2 <= 1
-            and 0 <= y1 < y2 <= 1
-            and (x2 - x1) * (y2 - y1) < 0.98
-        ):
-            raise ValueError("ROI must leave background outside")
+        validate_roi(self.engine_roi)
         if self.engine_strong_threshold < self.engine_candidate_threshold:
             raise ValueError("strong threshold must be >= candidate threshold")
         if self.detect_window_enabled:
@@ -413,6 +408,15 @@ async def multi_channel(index: int, body: ChannelToggle):
         return await asyncio.to_thread(multi.set_channel, index, body.enabled)
     except ValueError as exc:
         raise HTTPException(400, str(exc))
+
+@app.put('/api/multi/recording/{index}')
+async def multi_recording(index: int, body: ChannelToggle):
+    try:
+        action = multi.start_recording if body.enabled else multi.stop_recording
+        return await asyncio.to_thread(action, index)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
 
 class ROIUpdate(BaseModel):
     roi: list[float] = Field(min_length=4, max_length=4)

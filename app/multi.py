@@ -2,12 +2,15 @@ import json
 import hashlib
 import re
 import threading
+import subprocess
+import uuid
+from datetime import datetime
 import urllib.request
 import urllib.error
 import http.cookiejar
 from pathlib import Path
 
-from .core import Monitor, detection_window, validate_stream
+from .core import Monitor, detection_window, validate_roi, validate_stream
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -40,6 +43,10 @@ class MultiMonitor:
         self.sources = []
         self._scheduler = None
         self._scheduler_stop = threading.Event()
+        self._auto_start = True
+        self.scheduler_error = None
+        self.recordings = {}
+        self.recording_dir = ROOT / 'recordings'
         self.roi_path = self.store.root / 'multi-roi.json'
         try:
             self.rois = json.loads(self.roi_path.read_text(encoding='utf-8'))
@@ -95,6 +102,7 @@ class MultiMonitor:
 
     def start(self):
         with self.control:
+            self._auto_start = True
             return self._start()
 
     @staticmethod
@@ -108,7 +116,12 @@ class MultiMonitor:
         sources = [(lines[i], validate_stream(lines[i+1])) for i in range(0, len(lines), 2)]
         if enabled_indices is not None and any(i < 0 or i >= len(sources) for i in enabled_indices):
             raise ValueError('画面不存在')
-        self.stop()
+        for index, old_source in enumerate(self.sources):
+            if (index >= len(sources) or old_source != sources[index]) and self.recording_status(index)['state'] == 'recording':
+                self.stop_recording(index)
+                with self.lock:
+                    self.recordings.pop(index, None)
+        self._stop()
         with self.lock:
             self.generation += 1
             generation = self.generation
@@ -137,9 +150,10 @@ class MultiMonitor:
     def tick(self):
         """Keep video streams connected independently of the recognition window."""
         with self.control:
-            if not self.monitors:
+            if self._auto_start and not self.monitors:
                 self._start()
         return self.snapshot()
+
 
     def start_scheduler(self, interval=0.5):
         if self._scheduler is not None and self._scheduler.is_alive():
@@ -154,11 +168,21 @@ class MultiMonitor:
         while not self._scheduler_stop.wait(interval):
             try:
                 self.tick()
-            except Exception:
-                pass
+                with self.lock:
+                    self.scheduler_error = None
+            except Exception as exc:
+                message = str(exc)[:240] or type(exc).__name__
+                with self.lock:
+                    changed = self.scheduler_error != message
+                    self.scheduler_error = message
+                if changed:
+                    self.store.event('scheduler_error', message=message)
 
     def shutdown(self):
         self._scheduler_stop.set()
+        for index in list(self.recordings):
+            if self.recording_status(index)['state'] == 'recording':
+                self.stop_recording(index)
         if self._scheduler is not None:
             self._scheduler.join(timeout=2)
             self._scheduler = None
@@ -200,6 +224,10 @@ class MultiMonitor:
 
     def stop(self):
         with self.control:
+            self._auto_start = False
+            for index in list(self.recordings):
+                if self.recording_status(index)['state'] == 'recording':
+                    self.stop_recording(index)
             return self._stop()
 
     def _stop(self):
@@ -238,10 +266,64 @@ class MultiMonitor:
                 _, monitor = self.monitors[index]
             return monitor.set_detection(enabled)
 
+    def recording_status(self, index):
+        with self.lock:
+            record = self.recordings.get(index)
+            if not record:
+                return {'state': 'idle'}
+            code = record['process'].poll()
+            state = record['state'] if record['state'] != 'recording' else ('recording' if code is None else ('ended' if code == 0 else 'error'))
+            return {'state': state, 'filename': record['path'].name, 'error': '录制中断，请检查信号和磁盘' if state == 'error' else None}
+
+    def start_recording(self, index):
+        with self.control:
+            with self.lock:
+                if not 0 <= index < len(self.sources):
+                    raise ValueError('画面不存在')
+                previous = self.recordings.get(index)
+                if previous and previous['process'].poll() is None:
+                    raise ValueError('该画面正在录制')
+                name, url = self.sources[index]
+                monitor = self.monitors[index][1]
+            if monitor.snapshot().get('phase') != 'running':
+                raise ValueError('当前画面未连接，无法录制')
+            self.recording_dir.mkdir(parents=True, exist_ok=True)
+            filename = f"channel-{index + 1}-{datetime.now():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:8]}.mkv"
+            path = self.recording_dir / filename
+            options = ['-rtsp_transport', 'tcp'] if url.startswith(('rtsp://', 'rtsps://')) else []
+            try:
+                process = subprocess.Popen(['ffmpeg', '-hide_banner', '-loglevel', 'error', '-rw_timeout', '5000000', *options, '-i', url, '-map', '0:v:0', '-map', '0:a?', '-c', 'copy', '-f', 'matroska', '-y', str(path)], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except OSError as exc:
+                raise ValueError('无法启动录制，请检查 FFmpeg') from exc
+            with self.lock:
+                self.recordings[index] = {'process': process, 'path': path, 'state': 'recording'}
+            self.store.event('recording_started', source=name, filename=filename)
+            return self.recording_status(index)
+
+    def stop_recording(self, index):
+        with self.control:
+            with self.lock:
+                record = self.recordings.get(index)
+                if not record or record['process'].poll() is not None:
+                    raise ValueError('该画面没有正在进行的录制')
+                proc = record['process']
+            try:
+                proc.stdin.write(b'q\n')
+                proc.stdin.flush()
+                proc.wait(timeout=8)
+            except (OSError, subprocess.TimeoutExpired):
+                proc.kill()
+                proc.wait()
+            finally:
+                if proc.stdin:
+                    proc.stdin.close()
+            with self.lock:
+                record['state'] = 'ended' if proc.returncode == 0 else 'error'
+            self.store.event('recording_stopped', channel=index + 1, filename=record['path'].name, status=record['state'])
+            return self.recording_status(index)
+
     def set_roi(self, index, roi):
-        x1, y1, x2, y2 = roi
-        if not (0 <= x1 < x2 <= 1 and 0 <= y1 < y2 <= 1 and (x2-x1)*(y2-y1) < 0.98):
-            raise ValueError('检测区域无效')
+        validate_roi(roi)
         with self.control:
             with self.lock:
                 if not 0 <= index < len(self.monitors):
@@ -278,8 +360,9 @@ class MultiMonitor:
                 'link_base': self.base,
                 'running': bool(monitors),
                 'window': window,
+                'scheduler_error': self.scheduler_error,
             }
-        result['channels'] = [{'name': name, **monitor.snapshot()} for name, monitor in monitors]
+        result['channels'] = [{'name': name, **monitor.snapshot(), 'recording': self.recording_status(index)} for index, (name, monitor) in enumerate(monitors)]
         return result
 
     def get(self, index):

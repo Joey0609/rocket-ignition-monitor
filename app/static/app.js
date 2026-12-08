@@ -68,7 +68,7 @@ async function api(path, options = {}) {
   if (!r.ok) {
     if (r.status === 401 && path !== "login") showLogin();
     throw Error(
-      typeof data.detail === "string" ? data.detail : "参数无效，请检查配置",
+      typeof data.detail === "string" ? data.detail : (Array.isArray(data.detail) ? String(data.detail[0]?.msg || "参数无效，请检查配置").replace(/^Value error, /, "") : "参数无效，请检查配置"),
     );
   }
   return data;
