@@ -1,6 +1,6 @@
 'use strict';
 const $ = id => document.getElementById(id);
-let running=false, busy=false, authed=false, channels=[], windowInfo=null, clockOffset=0, editingIndex=null, selection=null, dragStart=null, roiImageUrl=null, linkHost='127.0.0.1', linkPort=5000, previewBase='http://120.79.3.2:5000';
+let running=false, busy=false, authed=false, channels=[], currentSources=[], maxSources=10, windowInfo=null, clockOffset=0, editingIndex=null, selection=null, dragStart=null, roiImageUrl=null, linkHost='127.0.0.1', linkPort=5000, previewBase='http://120.79.3.2:5000';
 const states={IDLE:'待机',WARMUP:'建立背景',ARMED:'持续监测',VERIFYING:'疑似点火',CONFIRMED:'点火已确认',REVIEW:'点火已确认',PAUSED:'画面复核',COOLDOWN:'纠错冷却',STOPPED:'已停止',DETECTION_OFF:'识别已停止'};
 async function api(path,options={}){const response=await fetch('/api/'+path,{...options,headers:{'Content-Type':'application/json',...(options.headers||{})}});const data=await response.json();if(!response.ok){const err=Error(data.detail||'请求失败');err.status=response.status;throw err}return data}
 function setAuth(ok){authed=ok;$('login-view').hidden=ok;$('dashboard').hidden=!ok;if(!ok)$('login-password').focus()}
@@ -41,6 +41,56 @@ $('detect-config-open').onclick=openDetect;
 $('detect-close').onclick=()=>$('detect-dialog').close();
 $('detect-cancel').onclick=()=>$('detect-dialog').close();
 $('detect-dialog').onclick=e=>{if(e.target===$('detect-dialog'))$('detect-dialog').close()};
+function updateSourceRowControls(){
+  const rows=$('sources-list').querySelectorAll('.source-row');
+  rows.forEach((row,i)=>{
+    row.querySelector('.source-index').textContent=String(i+1);
+    row.querySelector('.source-remove').disabled=rows.length<=1;
+  });
+  $('add-source-btn').disabled=rows.length>=maxSources;
+}
+function appendSourceRow(name='',url=''){
+  const rows=$('sources-list').querySelectorAll('.source-row');
+  if(rows.length>=maxSources)return;
+  const row=document.createElement('div');
+  row.className='source-row';
+  row.innerHTML='<span class="source-index"></span><input class="source-name" type="text" maxlength="40" placeholder="拉流名称" required><input class="source-url" type="text" maxlength="512" placeholder="rtmp://... 或 rtsp://..." required><button type="button" class="secondary source-remove">删除</button>';
+  row.querySelector('.source-name').value=name||('拉流'+(rows.length+1));
+  row.querySelector('.source-url').value=url||'';
+  row.querySelector('.source-remove').onclick=()=>{if($('sources-list').querySelectorAll('.source-row').length>1){row.remove();updateSourceRowControls()}};
+  $('sources-list').appendChild(row);
+  updateSourceRowControls();
+}
+async function openSources(){
+  $('sources-error').textContent='';
+  let list=currentSources;
+  try{
+    const res=await api('multi/sources');
+    if(Array.isArray(res.sources)&&res.sources.length)list=res.sources;
+    if(res.max_sources)maxSources=res.max_sources;
+  }catch{}
+  $('sources-list').replaceChildren();
+  (list.length?list:[{name:'拉流1',url:''}]).forEach(s=>appendSourceRow(s.name,s.url));
+  $('sources-dialog').showModal();
+}
+$('sources-config-open').onclick=openSources;
+$('sources-close').onclick=()=>$('sources-dialog').close();
+$('sources-cancel').onclick=()=>$('sources-dialog').close();
+$('sources-dialog').onclick=e=>{if(e.target===$('sources-dialog'))$('sources-dialog').close()};
+$('add-source-btn').onclick=()=>appendSourceRow();
+$('sources-form').onsubmit=async e=>{
+  e.preventDefault();$('sources-error').textContent='';
+  const rows=[...$('sources-list').querySelectorAll('.source-row')];
+  const sources=rows.map(r=>({name:r.querySelector('.source-name').value.trim(),url:r.querySelector('.source-url').value.trim()}));
+  if(!sources.length||sources.length>maxSources){$('sources-error').textContent='拉流服务器数量须在 1 到 '+maxSources+' 个之间';return}
+  if(sources.some(s=>!s.name||!s.url)){$('sources-error').textContent='请填写每路的名称和拉流地址';return}
+  const btn=$('sources-save');btn.disabled=true;
+  try{
+    await api('multi/sources',{method:'PUT',body:JSON.stringify({sources})});
+    $('sources-dialog').close();
+    await refresh();
+  }catch(err){$('sources-error').textContent=err.message}finally{btn.disabled=false}
+};
 $('detect-form').onsubmit=async e=>{
   e.preventDefault();$('detect-error').textContent='';
   const enabled=$('detect-enabled').checked,start=$('detect-start').value,end=$('detect-end').value;
@@ -87,10 +137,13 @@ async function refresh(){try{
   if(windowInfo)clockOffset=Date.now()/1000-windowInfo.now;
   renderWindow();
   channels=data.channels;
+  if(Array.isArray(data.sources))currentSources=data.sources;
+  if(data.max_sources)maxSources=data.max_sources;
   running=!!data.running||data.channels.length>0;
   $('reset-ignition').disabled=!running||busy;
   const root=$('channels');
-  if(root.children.length!==Math.max(6,data.channels.length)){root.replaceChildren();for(let i=0;i<Math.max(6,data.channels.length);i++)root.appendChild(card(i))}
+  const cardCount=data.channels.length||6;
+  if(root.children.length!==cardCount){root.replaceChildren();for(let i=0;i<cardCount;i++)root.appendChild(card(i))}
   Array.from(root.children).forEach((el,i)=>{
     const c=data.channels[i];
     el.querySelector('strong').textContent=c?.name||(['拉流一','拉流二','拉流三','拉流四','拉流五','总拉流'][i]||'画面');

@@ -38,7 +38,7 @@ DATA.mkdir(parents=True, exist_ok=True)
 DATA.chmod(0o700)
 UPLOADS = DATA / "uploads"
 UPLOADS.mkdir(exist_ok=True)
-ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "admin123")
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "spacelensnb")
 store = Store(DATA)
 monitor = Monitor(store)
 multi = MultiMonitor(store)
@@ -367,6 +367,30 @@ async def multi_login(body: CountdownLogin):
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     return {"ok": True}
+
+class SourceItem(BaseModel):
+    name: str = Field(min_length=1, max_length=40)
+    url: str = Field(min_length=1, max_length=512)
+
+class SourcesUpdate(BaseModel):
+    sources: list[SourceItem] = Field(min_length=1, max_length=10)
+
+@app.get("/api/multi/sources")
+async def multi_sources_get():
+    try:
+        return {"sources": multi.get_sources(), "max_sources": 10}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+@app.put("/api/multi/sources")
+async def multi_sources_put(body: SourcesUpdate):
+    try:
+        return await asyncio.to_thread(
+            multi.set_sources,
+            [{"name": item.name, "url": item.url} for item in body.sources],
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
 
 @app.post("/api/multi/start")
 async def multi_start():

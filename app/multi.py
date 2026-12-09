@@ -13,6 +13,7 @@ from pathlib import Path
 from .core import Monitor, detection_window, validate_roi, validate_stream
 
 ROOT = Path(__file__).resolve().parent.parent
+MAX_SOURCES = 10
 
 class MultiMonitor:
     def __init__(self, store):
@@ -111,9 +112,41 @@ class MultiMonitor:
     def source_key(url):
         return hashlib.sha256(url.encode('utf-8')).hexdigest()
 
+    def get_sources(self):
+        path = ROOT / 'source.txt'
+        if not path.exists():
+            return []
+        lines = [x.strip() for x in path.read_text(encoding='utf-8-sig').splitlines() if x.strip()]
+        if len(lines) % 2:
+            raise ValueError('视频源配置无效')
+        return [{'name': lines[i], 'url': lines[i + 1]} for i in range(0, len(lines), 2)]
+
+    def set_sources(self, items):
+        if not isinstance(items, list) or not items or len(items) > MAX_SOURCES:
+            raise ValueError(f'拉流服务器数量须在 1 到 {MAX_SOURCES} 个之间')
+        cleaned = []
+        for idx, item in enumerate(items, 1):
+            name = (item.get('name') or '').strip()
+            url = (item.get('url') or '').strip()
+            if not name or '\n' in name or '\r' in name:
+                raise ValueError(f'第 {idx} 路名称不能为空')
+            if len(name) > 40:
+                raise ValueError(f'第 {idx} 路名称不能超过 40 个字符')
+            cleaned.append((name, validate_stream(url)))
+        content = '\n'.join(f'{name}\n{url}' for name, url in cleaned) + '\n'
+        path = ROOT / 'source.txt'
+        temp = path.with_suffix('.tmp')
+        temp.write_text(content, encoding='utf-8')
+        temp.replace(path)
+        self.store.event('sources_saved', count=len(cleaned))
+        with self.control:
+            if self._auto_start or self.monitors:
+                return self._start()
+        return self.snapshot()
+
     def _start(self, enabled_indices=None, active_from=None):
         lines = [x.strip() for x in (ROOT / 'source.txt').read_text(encoding='utf-8-sig').splitlines() if x.strip()]
-        if len(lines) % 2 or not lines or len(lines) > 12:
+        if len(lines) % 2 or not lines or len(lines) > MAX_SOURCES * 2:
             raise ValueError('视频源配置无效')
         sources = [(lines[i], validate_stream(lines[i+1])) for i in range(0, len(lines), 2)]
         if enabled_indices is not None and any(i < 0 or i >= len(sources) for i in enabled_indices):
@@ -365,6 +398,8 @@ class MultiMonitor:
                 'running': bool(monitors),
                 'window': window,
                 'scheduler_error': self.scheduler_error,
+                'max_sources': MAX_SOURCES,
+                'sources': [{'name': name, 'url': url} for name, url in self.sources],
             }
         result['channels'] = [{'name': name, **monitor.snapshot(), 'recording': self.recording_status(index)} for index, (name, monitor) in enumerate(monitors)]
         return result
